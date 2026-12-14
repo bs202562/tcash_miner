@@ -1,0 +1,29 @@
+# Local identity, wallet, runtime statistics and captures
+receive-address*.txt
+*.url
+wallet*/
+.env*
+logs/
+*.log
+*.err
+*.pid
+lab/results/
+*.dat
+*.key
+*.pem
+*.sqlite*
+# Generated native files and local dependencies
+build/
+*.exe
+*.obj
+*.pdb
+*.inc
+*.fatbin
+*.cubin
+node_modules/
+.deps/
+.venv/
+__pycache__/
+*.py[cod]
+.vs/
+.vscode/

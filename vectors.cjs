@@ -6,7 +6,7 @@ const { spawnSync } = require('node:child_process');
 const path = join(__dirname,'lab');
 mkdirSync(join(path,'results'), {recursive:true});
 const inputs = readFileSync(join(path,'verify','official-vectors.jsonl'),'utf8').trim().split(/\r?\n/).map(s=>JSON.parse(s));
-for (const mode of (process.argv.length > 2 ? process.argv.slice(2) : ['batchwide'])) {
+for (const mode of (process.argv.length > 2 ? process.argv.slice(2) : ['batchv2'])) {
   if (!/^[a-z0-9_-]+$/i.test(mode)) throw new Error('Bad build');
   const stock = mode === 'full';
   const exe = stock ? process.env.TCASH_STOCK

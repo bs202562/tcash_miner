@@ -1,6 +1,6 @@
 {
   "name": "tcash-miner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Windows CUDA Graphs solver and pool client for TCASH (Equihash 200,9 with BLAKE3)",
   "license": "GPL-3.0-only",
@@ -11,7 +11,8 @@
     "build": "build.cmd",
     "start": "node mine.cjs",
     "test": "node --test test/pool.test.cjs",
-    "vectors": "node vectors.cjs batchwide",
-    "bench": "node bench.cjs batchwide 2048"
+    "test:gpu": "node --test test/streams.test.cjs",
+    "vectors": "node vectors.cjs batchv2",
+    "bench": "node bench.cjs batchv2 2048"
   }
 }

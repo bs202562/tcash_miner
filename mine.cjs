@@ -85,7 +85,7 @@ class GraphMiner extends PoolMiner {
       }
       if (buffer.length > 2700) this.stop('CUDA response too long');
     });
-    // Two graphs execute in order. One extra nonce covers the IPC turnaround.
+    // The worker queues at most eight inputs and always emits in input order.
     const depth = 9;
     for (let i = 0; i < depth; ++i) produce();
   }
@@ -94,7 +94,7 @@ class GraphMiner extends PoolMiner {
 const pipe = '\\\\.\\pipe\\tcash-graph-miner-gpu01';
 const lock = net.createServer(client => client.end());
 async function main() {
-  const variant = 'batchwide';
+  const variant = 'batchv2';
   const exe = path.join(__dirname, 'build', variant, 'tcash-fast.exe');
   if (!fs.existsSync(exe)) throw new Error('Run build.cmd before mining.');
   const addressFile = path.join(__dirname, 'receive-address.txt');

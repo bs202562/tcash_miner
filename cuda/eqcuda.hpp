@@ -1,5 +1,6 @@
 // CUDA-DJEZO, GPL-3.0. TCASH 2026-12-12: shared host/device layout.
 // Modified 2026-12-14: raise the R8 output cap from 624 to 768 per bucket.
+// Modified 2026-12-15: interleaved bucket tiles and new R2/R3 record formats.
 #pragma once
 #include <stdint.h>
 
@@ -69,21 +70,39 @@ struct alignas(8) slottiny
 };
 
 
+
+// Adjacent buckets share an interleaved band of L entries per bucket.
+// Keep logical indices unchanged, including indices followed by R9.
+template<typename T, u32 Buckets, u32 Slots, u32 L>
+struct bands {
+    static_assert(Slots % L == 0, "incomplete tile");
+    T data[Slots / L][Buckets][L];
+#ifdef __CUDACC__
+    struct row {
+        bands* table;
+        u32 bucket;
+        __device__ __forceinline__ T& operator[](u32 i) const {
+            return table->data[i / L][bucket][i % L];
+        }
+        __device__ __forceinline__ T* operator+(u32 i) const {
+            return &(*this)[i];
+        }
+    };
+    __device__ __forceinline__ row operator[](u32 b) { return row{this,b}; }
+#endif
+};
+
 template <u32 RB, u32 SM>
 struct equi
 {
-	slot round0trees[4096][RB8_NSLOTS];
-	slot trees[1][NBUCKETS][NSLOTS];
-	struct
-	{
-		slotsmall treessmall[NSLOTS];
-		slottiny treestiny[NSLOTS];
-	} round2trees[NBUCKETS];
-	struct
-	{
-		slotsmall treessmall[NSLOTS];
-		slottiny treestiny[NSLOTS];
-	} round3trees[NBUCKETS];
+	bands<slot,4096,RB8_NSLOTS,16> round0trees;
+	bands<slot,NBUCKETS,NSLOTS,16> trees[1];
+	// R2 writes payload and back-reference in the same 32-byte sector.
+    struct alignas(32) r2slot { slotsmall data, meta; };
+    bands<r2slot,NBUCKETS,NSLOTS,16> round2trees;
+	// R3 carries 129 hash bits plus a 31-bit parent reference.
+    bands<slotsmall,NBUCKETS,NSLOTS,16> values3;
+    bands<u32,NBUCKETS,NSLOTS,32> links3;
 	slotsmall treessmall[4][NBUCKETS][NSLOTS];
 	slottiny treestiny[1][4096][RB8_NSLOTS_LD];
 	u32 round4bidandsids[NBUCKETS][NSLOTS];

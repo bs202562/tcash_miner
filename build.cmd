@@ -8,7 +8,7 @@ if not defined vs goto fail
 call "%vs%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 goto fail
 if not defined CUDA_PATH goto fail
-set "out=%~dp0build\batchwide"
+set "out=%~dp0build\batchv2"
 if not exist "%out%" mkdir "%out%"
 "%CUDA_PATH%\bin\nvcc.exe" --fatbin -std=c++17 -arch=sm_75 -DTCASH_EH_BLAKE3 -I"cuda" -Xptxas=-dlcm=ca,-dscm=cs,-v cuda\equi_miner.cu -o "%out%\kernels.fatbin"
 if errorlevel 1 goto fail

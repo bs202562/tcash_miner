@@ -1,3 +1,4 @@
+// Modified 2026-12-15: share the first BLAKE3 column substeps across the CTA.
 /*
  * tcash_round0.cuh: TCASH's round-0 code for cuda_djezo that is not BLAKE2b's hand-unrolled kernel:
  * the BLAKE3 Equihash list call (PLAN-POW-BLAKE3 §2.3, CHANGES POW-B3-4b), the entry layout
@@ -45,16 +46,53 @@ TCASH_R0_FN uint32_t tcash_r0_byte_perm(uint32_t x, uint32_t y, uint32_t s)
 #endif
 }
 
-TCASH_R0_FN void tcash_r0_b3_g(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t x, uint32_t y)
+TCASH_R0_FN void tcash_r0_b3_g_first(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t x)
 {
 	a = a + b + x;
 	d = tcash_r0_rotr32(d ^ a, 16);
 	c = c + d;
 	b = tcash_r0_rotr32(b ^ c, 12);
+}
+
+TCASH_R0_FN void tcash_r0_b3_g_last(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t y)
+{
 	a = a + b + y;
 	d = tcash_r0_rotr32(d ^ a, 8);
 	c = c + d;
 	b = tcash_r0_rotr32(b ^ c, 7);
+}
+
+TCASH_R0_FN void tcash_r0_b3_g(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d, uint32_t x, uint32_t y)
+{
+	tcash_r0_b3_g_first(a, b, c, d, x);
+	tcash_r0_b3_g_last(a, b, c, d, y);
+}
+
+TCASH_R0_FN uint32_t tcash_r0_blake3_iv(unsigned column)
+{
+	constexpr uint32_t iv[] = {0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au};
+	return iv[column];
+}
+
+TCASH_R0_FN uint32_t tcash_r0_blake3_tail_word(unsigned column)
+{
+	constexpr uint32_t tail[] = {0, 0, 16, 74};
+	return tail[column];
+}
+
+// Column 1 is the only first-round column that depends on the per-thread word g.
+TCASH_R0_FN void tcash_r0_blake3_column(unsigned column, uint32_t& a, uint32_t& b,
+                                      uint32_t& c, uint32_t& d, uint32_t x, uint32_t y)
+{
+	c = tcash_r0_blake3_iv(column);
+	d = tcash_r0_blake3_tail_word(column);
+	tcash_r0_b3_g_first(a, b, c, d, x);
+	const uint32_t ah = a, bh = b, ch = c, dh = d;
+	tcash_r0_b3_g_last(a, b, c, d, y);
+	a = column == 1 ? ah : a;
+	b = column == 1 ? bh : b;
+	c = column == 1 ? ch : c;
+	d = column == 1 ? dh : d;
 }
 
 // BLAKE3 list call g of TCASH's Equihash (200, 9): the final compression of the one-chunk input
@@ -66,22 +104,21 @@ TCASH_R0_FN void tcash_r0_b3_g(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& 
 //
 // In djezo's BLAKE2b layout (u64 h[j] = out[2j] | out[2j + 1] << 32), these are its v32[0..12],
 // so digit_first's entry extraction (tcash_r0_entries) applies unchanged.
-TCASH_R0_FN void tcash_r0_blake3_call(const uint32_t cv2[8], const uint32_t tail[3], uint32_t g, uint32_t out[13])
+template <bool columns_ready>
+TCASH_R0_FN void tcash_r0_blake3_compress(const uint32_t cv2[8], const uint32_t tail[3],
+                                        uint32_t g, uint32_t s[16], uint32_t out[13])
 {
 	uint32_t m[16] = {tail[0], tail[1], tail[2], g, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
-	uint32_t s[16] = {
-		cv2[0], cv2[1], cv2[2], cv2[3], cv2[4], cv2[5], cv2[6], cv2[7],
-		0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au, // IV[0..4]
-		0, 0,                                               // counter
-		16,                                                 // block length
-		74,                                                 // flags
-	};
 	TCASH_R0_UNROLL
 	for (int r = 0; r < 7; r++) {
-		tcash_r0_b3_g(s[0], s[4], s[8], s[12], m[0], m[1]);
-		tcash_r0_b3_g(s[1], s[5], s[9], s[13], m[2], m[3]);
-		tcash_r0_b3_g(s[2], s[6], s[10], s[14], m[4], m[5]);
-		tcash_r0_b3_g(s[3], s[7], s[11], s[15], m[6], m[7]);
+		if (columns_ready && r == 0)
+			tcash_r0_b3_g_last(s[1], s[5], s[9], s[13], g);
+		else {
+			tcash_r0_b3_g(s[0], s[4], s[8], s[12], m[0], m[1]);
+			tcash_r0_b3_g(s[1], s[5], s[9], s[13], m[2], m[3]);
+			tcash_r0_b3_g(s[2], s[6], s[10], s[14], m[4], m[5]);
+			tcash_r0_b3_g(s[3], s[7], s[11], s[15], m[6], m[7]);
+		}
 		tcash_r0_b3_g(s[0], s[5], s[10], s[15], m[8], m[9]);
 		tcash_r0_b3_g(s[1], s[6], s[11], s[12], m[10], m[11]);
 		tcash_r0_b3_g(s[2], s[7], s[8], s[13], m[12], m[13]);
@@ -96,6 +133,30 @@ TCASH_R0_FN void tcash_r0_blake3_call(const uint32_t cv2[8], const uint32_t tail
 	for (int i = 0; i < 8; i++) out[i] = s[i] ^ s[i + 8];
 	TCASH_R0_UNROLL
 	for (int i = 0; i < 5; i++) out[8 + i] = s[8 + i] ^ cv2[i];
+}
+
+TCASH_R0_FN void tcash_r0_blake3_call(const uint32_t cv2[8], const uint32_t tail[3],
+                                    uint32_t g, uint32_t out[13])
+{
+	uint32_t s[16];
+	TCASH_R0_UNROLL
+	for (unsigned i = 0; i < 4; ++i) {
+		s[i] = cv2[i];
+		s[4 + i] = cv2[4 + i];
+		s[8 + i] = tcash_r0_blake3_iv(i);
+		s[12 + i] = tcash_r0_blake3_tail_word(i);
+	}
+	tcash_r0_blake3_compress<false>(cv2, tail, g, s, out);
+}
+
+TCASH_R0_FN void tcash_r0_blake3_from_columns(const uint32_t cv2[8], const uint32_t tail[3],
+                                            uint32_t g, const uint32_t first_columns[16], uint32_t out[13])
+{
+	uint32_t s[16];
+	TCASH_R0_UNROLL
+	for (unsigned i = 0; i < 16; ++i)
+		s[i] = first_columns[i];
+	tcash_r0_blake3_compress<true>(cv2, tail, g, s, out);
 }
 
 // Round 0's two entries of list call `block` from its output words v[0..12], exactly as djezo's

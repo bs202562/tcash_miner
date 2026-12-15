@@ -1,3 +1,5 @@
+// Modified 2026-12-15: reuse BLAKE3 columns and keep R3 links in 31 bits.
+// R5 uses shared predecessor chains and an overflow-safe secondary work list.
 // Modified 2026-12-14: size the R9 shared scratch and counter for 768 input rows.
 /*
   Equihash solver created by djeZo (l33tsoftw@gmail.com) for NiceHash
@@ -399,6 +401,25 @@ __global__ void digit_first(equi<RB, SM>* eq, u32 nonce, u64 m0)
 }
 
 #ifdef TCASH_EH_BLAKE3
+__device__ __forceinline__ void tcash_r0_prepare_column(const u32* state, u32* first_columns,
+                                                        const u32 column)
+{
+	u32 a = __ldca(&state[column]);
+	u32 b = __ldca(&state[4 + column]);
+	u32 c, d;
+	// Load valid words in all four active lanes. Predicate the register values
+	// to avoid separate divergent loads based on this lane's BLAKE3 column.
+	const u32 xword = __ldca(&state[8 + 2 * (column & 1)]);
+	const u32 yword = __ldca(&state[9]);
+	const u32 x = column < 2 ? xword : 0;
+	const u32 y = column == 0 ? yword : 0;
+	tcash_r0_blake3_column(column, a, b, c, d, x, y);
+	first_columns[column] = a;
+	first_columns[4 + column] = b;
+	first_columns[8 + column] = c;
+	first_columns[12 + column] = d;
+}
+
 // TCASH (CHANGES POW-B3-4b): round 0 with the BLAKE3 list hash. Thread `block` computes list call
 // g = block (one BLAKE3 compression, tcash_r0_blake3_call) and stores its two entries like
 // digit_first (tcash_r0_entries), so rounds 1..9 are shared with the BLAKE2b path.
@@ -409,14 +430,17 @@ __device__ __forceinline__ void digit_first_blake3(equi<RB, SM>* eq)
 {
 	const u32 block = blockIdx.x * blockDim.x + threadIdx.x;
 	__shared__ u32 b3_state[11];
+	__shared__ u32 first_columns[16];
 
 	if (threadIdx.x < 11)
 		b3_state[threadIdx.x] = __ldca(&eq->blake_h32[threadIdx.x]);
+	if (threadIdx.x < 4)
+		tcash_r0_prepare_column(eq->blake_h32, first_columns, threadIdx.x);
 
 	__syncthreads();
 
 	u32 v[13];
-	tcash_r0_blake3_call(b3_state, b3_state + 8, block, v);
+	tcash_r0_blake3_from_columns(b3_state, b3_state + 8, block, first_columns, v);
 
 	u32 bucket[2];
 	u32 words[2][8];
@@ -441,13 +465,17 @@ __device__ __forceinline__ void digit_first_blake3(equi<RB, SM>* eq)
 extern "C" __global__ void blake3_check_kernel(const u32* b3_state, const u32* gs, u32* out)
 {
 	const u32 i = threadIdx.x;
+	__shared__ u32 first_columns[16];
+	if (i < 4)
+		tcash_r0_prepare_column(b3_state, first_columns, i);
+	__syncthreads();
 	if (i >= 4)
 		return;
 	u32 cv2[8], tail[3];
 	for (int j = 0; j < 8; j++) cv2[j] = b3_state[j];
 	for (int j = 0; j < 3; j++) tail[j] = b3_state[8 + j];
 	u32 v[13], bucket[2], words[2][8];
-	tcash_r0_blake3_call(cv2, tail, gs[i], v);
+	tcash_r0_blake3_from_columns(cv2, tail, gs[i], first_columns, v);
 	tcash_r0_entries(v, gs[i], bucket, words);
 	u32* o = out + 31 * i;
 	for (int j = 0; j < 13; j++) o[j] = v[j];
@@ -632,7 +660,7 @@ __device__ __forceinline__ void digit_2(equi<RB, SM>* eq)
 	else if (threadid == (THREADS - 33))
 		next_pair = 0;
 
-	slot* buck = eq->trees[0][bucketid];
+	auto buck = eq->trees[0][bucketid];
 	u32 bsize = umin(eq->edata.nslots[1][bucketid], NSLOTS);
 
 	u32 hr[2];
@@ -694,13 +722,13 @@ __device__ __forceinline__ void digit_2(equi<RB, SM>* eq)
 			if (xorslot < NSLOTS)
 			{
 				*(uint4*)(&xors[1]) = tt[i] ^ lastword2[p];
-				slotsmall &xs = eq->round2trees[xorbucketid].treessmall[xorslot];
+				slotsmall &xs = eq->round2trees[xorbucketid][xorslot].data;
 				*(uint4*)(&xs.hash[0]) = *(uint4*)(&xors[0]);
-				slottiny &xst = eq->round2trees[xorbucketid].treestiny[xorslot];
+				slotsmall &xst = eq->round2trees[xorbucketid][xorslot].meta;
 				uint2 ttx;
 				ttx.x = xors[4];
 				ttx.y = PACKER::set_bucketid_and_slots(bucketid, si[i], p, RB, SM);
-				*(uint2*)(&xst.hash[0]) = ttx;
+				*(uint4*)(&xst.hash[0]) = make_uint4(ttx.x,ttx.y,0,0);
 			}
 
 			for (int k = 1; k != pos[i]; ++k)
@@ -732,13 +760,13 @@ __device__ __forceinline__ void digit_2(equi<RB, SM>* eq)
 		if (xorslot < NSLOTS)
 		{
 			*(uint4*)(&xors[1]) = lastword2[i] ^ lastword2[k];
-			slotsmall &xs = eq->round2trees[xorbucketid].treessmall[xorslot];
+			slotsmall &xs = eq->round2trees[xorbucketid][xorslot].data;
 			*(uint4*)(&xs.hash[0]) = *(uint4*)(&xors[0]);
-			slottiny &xst = eq->round2trees[xorbucketid].treestiny[xorslot];
+			slotsmall &xst = eq->round2trees[xorbucketid][xorslot].meta;
 			uint2 ttx;
 			ttx.x = xors[4];
 			ttx.y = PACKER::set_bucketid_and_slots(bucketid, i, k, RB, SM);
-			*(uint2*)(&xst.hash[0]) = ttx;
+			*(uint4*)(&xst.hash[0]) = make_uint4(ttx.x,ttx.y,0,0);
 		}
 	}
 }
@@ -788,8 +816,8 @@ __device__ __forceinline__ void digit_3(equi<RB, SM>* eq)
 		si[i] = i * THREADS + threadid;
 		if (si[i] >= bsize) break;
 
-		slotsmall &xs = eq->round2trees[bucketid].treessmall[si[i]];
-		slottiny &xst = eq->round2trees[bucketid].treestiny[si[i]];
+		slotsmall &xs = eq->round2trees[bucketid][si[i]].data;
+		slotsmall &xst = eq->round2trees[bucketid][si[i]].meta;
 
 		tt[i] = *(uint4*)(&xs.hash[0]);
 		lastword1[si[i]] = tt[i];
@@ -826,13 +854,11 @@ __device__ __forceinline__ void digit_3(equi<RB, SM>* eq)
 
 				if (xorslot < NSLOTS)
 				{
-					slotsmall &xs = eq->round3trees[xorbucketid].treessmall[xorslot];
+					slotsmall &xs = eq->values3[xorbucketid][xorslot];
 					*(uint4*)(&xs.hash[0]) = *(uint4*)(&xors[1]);
-					slottiny &xst = eq->round3trees[xorbucketid].treestiny[xorslot];
-					uint2 ttx;
-					ttx.x = bexor;
-					ttx.y = PACKER::set_bucketid_and_slots(bucketid, si[i], p, RB, SM);
-					*(uint2*)(&xst.hash[0]) = ttx;
+					// PRMT 0x2107 preserves rest bits 0..7 in the payload. Cache
+					// the remaining bit above the 31-bit Cantor reference.
+					eq->links3[xorbucketid][xorslot] = PACKER::set_bucketid_and_slots(bucketid, si[i], p, RB, SM) | ((bexor & 0x100u) << 23);
 				}
 			}
 
@@ -870,13 +896,9 @@ __device__ __forceinline__ void digit_3(equi<RB, SM>* eq)
 
 			if (xorslot < NSLOTS)
 			{
-				slotsmall &xs = eq->round3trees[xorbucketid].treessmall[xorslot];
+				slotsmall &xs = eq->values3[xorbucketid][xorslot];
 				*(uint4*)(&xs.hash[0]) = *(uint4*)(&xors[1]);
-				slottiny &xst = eq->round3trees[xorbucketid].treestiny[xorslot];
-				uint2 ttx;
-				ttx.x = bexor;
-				ttx.y = PACKER::set_bucketid_and_slots(bucketid, i, k, RB, SM);
-				*(uint2*)(&xst.hash[0]) = ttx;
+				eq->links3[xorbucketid][xorslot] = PACKER::set_bucketid_and_slots(bucketid, i, k, RB, SM) | ((bexor & 0x100u) << 23);
 			}
 		}
 	}
@@ -925,13 +947,13 @@ __device__ __forceinline__ void digit_4(equi<RB, SM>* eq)
 		si[i] = i * THREADS + threadid;
 		if (si[i] >= bsize) break;
 
-		slotsmall &xs = eq->round3trees[bucketid].treessmall[si[i]];
-		slottiny &xst = eq->round3trees[bucketid].treestiny[si[i]];
+		slotsmall &xs = eq->values3[bucketid][si[i]];
+		const u32 link = eq->links3[bucketid][si[i]];
 
 		// get xhash
 		tt[i] = *(uint4*)(&xs.hash[0]);
 		lastword[si[i]] = tt[i];
-		hr[i] = xst.hash[0] & RESTMASK;
+		hr[i] = (tt[i].x >> 24) | ((link >> 31) << 8);
 		pos[i] = atomicAdd(&ht_len[hr[i]], 1);
 		if (pos[i] < (SSM - 1)) ht[hr[i]][pos[i]] = si[i];
 	}
@@ -1004,41 +1026,25 @@ __device__ __forceinline__ void digit_4(equi<RB, SM>* eq)
 template <u32 RB, u32 SM, int SSM, typename PACKER, u32 MAXPAIRS, u32 THREADS>
 __device__ __forceinline__ void digit_5(equi<RB, SM>* eq)
 {
-	__shared__ u16 ht[NRESTS][(SSM - 1)];
+    static_assert(THREADS == 512 && 3 * THREADS >= NSLOTS, "incomplete R5 pass");
+    // Each row is an insertion-ordered chain. Every pair has a unique later endpoint.
+    constexpr u32 empty=0xffff, cap=1408;
+    __shared__ u32 heads[NRESTS];
+    __shared__ u16 older[NSLOTS];
 	__shared__ uint4 lastword[NSLOTS];
-	__shared__ int ht_len[NRESTS];
-	__shared__ int pairs[MAXPAIRS];
-	__shared__ u32 pairs_len;
-	__shared__ u32 next_pair;
-
-	const u32 threadid = threadIdx.x;
-	const u32 bucketid = blockIdx.x;
-
-	if (threadid < NRESTS)
-		ht_len[threadid] = 0;
-	else if (threadid == (THREADS - 1))
-		pairs_len = 0;
-	else if (threadid == (THREADS - 33))
-		next_pair = 0;
-
-	slotsmall* buck = eq->treessmall[3][bucketid];
+    __shared__ u32 tasks[cap], size;
+    const u32 threadid=threadIdx.x, bucketid=blockIdx.x;
+    if (threadid<NRESTS) heads[threadid]=empty;
+    if (threadid==0) size=0;
+    slotsmall* buck = eq->treessmall[3][bucketid];
 	u32 bsize = umin(eq->edata.nslots[4][bucketid], NSLOTS);
 
-	u32 hr[2];
-	int pos[2];
-	pos[0] = pos[1] = SSM;
-
-	u32 si[2];
-	uint4 tt[2];
-
-	// TCASH (GPU1): enabled. Without this barrier, a warp's atomicAdd on ht_len below can run
-	// before another warp has reset that entry (a race between warps, which upstream accepted
-	// for speed: "can rarely cause a crash"). Volta and newer schedule warps and threads
-	// independently, so the race is no longer rare enough to accept.
-	__syncthreads();
-
+	u32 hr[3];
+	u32 si[3];
+	uint4 tt[3];
+    __syncthreads();
 #pragma unroll
-	for (u32 i = 0; i != 2; ++i)
+	for (u32 i = 0; i != 3; ++i)
 	{
 		si[i] = i * THREADS + threadid;
 		if (si[i] >= bsize) break;
@@ -1048,64 +1054,13 @@ __device__ __forceinline__ void digit_5(equi<RB, SM>* eq)
 		tt[i] = *(uint4*)(&pslot1->hash[0]);
 		lastword[si[i]] = tt[i];
 		asm("bfe.u32 %0, %1, 4, %2;" : "=r"(hr[i]) : "r"(tt[i].x), "r"(RB));
-		pos[i] = atomicAdd(&ht_len[hr[i]], 1);
-		if (pos[i] < (SSM - 1)) ht[hr[i]][pos[i]] = si[i];
-	}
-
-	__syncthreads();
-	u32 xors[4];
+        older[si[i]]=static_cast<u16>(atomicExch(&heads[hr[i]],si[i]));
+    }
+    __syncthreads();
+    auto emit = [&](u32 i, u32 k) {
+        u32 xors[4];
 	u32 bexor, xorbucketid, xorslot;
-
-#pragma unroll
-	for (u32 i = 0; i != 2; ++i)
-	{
-		if (pos[i] >= SSM) continue;
-
-		if (pos[i] > 0)
-		{
-			u16 p = ht[hr[i]][0];
-
-			*(uint4*)(&xors[0]) = tt[i] ^ lastword[p];
-
-			if (xors[3] != 0)
-			{
-				bexor = __byte_perm(xors[0], xors[1], 0x1076);
-				asm("bfe.u32 %0, %1, %2, %3;" : "=r"(xorbucketid) : "r"(bexor), "r"(RB), "r"(BUCKBITS));
-				xorslot = atomicAdd(&eq->edata.nslots[5][xorbucketid], 1);
-				if (xorslot < NSLOTS)
-				{
-					slotsmall &xs = eq->treessmall[2][xorbucketid][xorslot];
-					uint4 ttx;
-					ttx.x = xors[1];
-					ttx.y = xors[2];
-					ttx.z = xors[3];
-					ttx.w = PACKER::set_bucketid_and_slots(bucketid, si[i], p, RB, SM);
-					*(uint4*)(&xs.hash[0]) = ttx;
-				}
-			}
-
-			for (int k = 1; k != pos[i]; ++k)
-			{
-				u32 pindex = atomicAdd(&pairs_len, 1);
-				if (pindex >= MAXPAIRS) break;
-				u16 prev = ht[hr[i]][k];
-				pairs[pindex] = __byte_perm(si[i], prev, 0x1054);
-			}
-		}
-	}
-
-	__syncthreads();
-
-	// process pairs
-	u32 plen = umin(pairs_len, MAXPAIRS);
-	u32 i, k;
-	for (u32 s = atomicAdd(&next_pair, 1); s < plen; s = atomicAdd(&next_pair, 1))
-	{
-		int pair = pairs[s];
-		i = __byte_perm(pair, 0, 0x4510);
-		k = __byte_perm(pair, 0, 0x4532);
-
-		*(uint4*)(&xors[0]) = lastword[i] ^ lastword[k];
+        *(uint4*)(&xors[0]) = lastword[i] ^ lastword[k];
 
 		if (xors[3] != 0)
 		{
@@ -1123,7 +1078,28 @@ __device__ __forceinline__ void digit_5(equi<RB, SM>* eq)
 				*(uint4*)(&xs.hash[0]) = tt;
 			}
 		}
-	}
+    };
+    #pragma unroll
+    for (u32 pass=0; pass<3; ++pass) {
+        const u32 i=pass*THREADS+threadid;
+        if (i>=bsize) break;
+        u32 k=older[i];
+        if (k==empty) continue;
+        emit(i,k);
+        k=older[k];
+
+        for (; k!=empty; k=older[k]) {
+            const u32 ix=atomicAdd(&size,1);
+            if (ix<cap) tasks[ix]=(i<<16)|k;
+            else emit(i,k); // Never lose work at queue overflow.
+        }
+    }
+    __syncthreads();
+    const u32 count=umin(size,cap);
+    for (u32 s=threadid;s<count;s+=THREADS) {
+        const u32 pair=tasks[s];
+        emit(pair>>16,pair&65535);
+    }
 }
 
 
@@ -1735,7 +1711,7 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		u32 ind[16];
 
 		u32 f1 = levels[lane];
-		const slottiny* buck_v4 = &eq->round3trees[PACKER::get_bucketid(f1, RB, SM)].treestiny[0];
+		auto buck_v4 = eq->links3[PACKER::get_bucketid(f1, RB, SM)];
 		const u32 slot1_v4 = PACKER::get_slot1(f1, RB, SM);
 		const u32 slot0_v4 = PACKER::get_slot0(f1, slot1_v4, RB, SM);
 
@@ -1745,16 +1721,16 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 #define CHECK_DUP(a) \
 	__any_sync(FULL_MASK, atomicExch(&susp[(ind[a] & ((1 << DUPBITS) - 1))], (ind[a] >> DUPBITS)) == (ind[a] >> DUPBITS))
 
-		u32 f2 = buck_v4[slot1_v4].hash[1];
-		const slottiny* buck_v3_1 = &eq->round2trees[PACKER::get_bucketid(f2, RB, SM)].treestiny[0];
+		u32 f2 = buck_v4[slot1_v4] & 0x7fffffffu;
+		auto buck_v3_1 = eq->round2trees[PACKER::get_bucketid(f2, RB, SM)];
 		const u32 slot1_v3_1 = PACKER::get_slot1(f2, RB, SM);
 		const u32 slot0_v3_1 = PACKER::get_slot0(f2, slot1_v3_1, RB, SM);
 
 		susp[64 + lane] = 0xffffffff;
 		susp[96 + lane] = 0xffffffff;
 
-		u32 f0 = buck_v3_1[slot1_v3_1].hash[1];
-		const slot* buck_v2_1 = eq->trees[0][PACKER::get_bucketid(f0, RB, SM)];
+		u32 f0 = buck_v3_1[slot1_v3_1].meta.hash[1];
+		auto buck_v2_1 = eq->trees[0][PACKER::get_bucketid(f0, RB, SM)];
 		const u32 slot1_v2_1 = PACKER::get_slot1(f0, RB, SM);
 		const u32 slot0_v2_1 = PACKER::get_slot0(f0, slot1_v2_1, RB, SM);
 
@@ -1762,7 +1738,7 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		susp[160 + lane] = 0xffffffff;
 
 		u32 f3 = buck_v2_1[slot1_v2_1].hash[6];
-		const slot* buck_fin_1 = eq->round0trees[packer_default::get_bucketid(f3, 8, RB8_NSLOTS)];
+		auto buck_fin_1 = eq->round0trees[packer_default::get_bucketid(f3, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_1 = packer_default::get_slot1(f3, 8, RB8_NSLOTS);
 		const u32 slot0_fin_1 = packer_default::get_slot0(f3, slot1_fin_1, 8, RB8_NSLOTS);
 
@@ -1777,7 +1753,7 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		if (CHECK_DUP(1)) continue;
 
 		u32 f4 = buck_v2_1[slot0_v2_1].hash[6];
-		const slot* buck_fin_2 = eq->round0trees[packer_default::get_bucketid(f4, 8, RB8_NSLOTS)];
+		auto buck_fin_2 = eq->round0trees[packer_default::get_bucketid(f4, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_2 = packer_default::get_slot1(f4, 8, RB8_NSLOTS);
 		const u32 slot0_fin_2 = packer_default::get_slot0(f4, slot1_fin_2, 8, RB8_NSLOTS);
 
@@ -1786,13 +1762,13 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		ind[3] = buck_fin_2[slot0_fin_2].hash[7];
 		if (CHECK_DUP(3)) continue;
 
-		u32 f5 = buck_v3_1[slot0_v3_1].hash[1];
-		const slot* buck_v2_2 = eq->trees[0][PACKER::get_bucketid(f5, RB, SM)];
+		u32 f5 = buck_v3_1[slot0_v3_1].meta.hash[1];
+		auto buck_v2_2 = eq->trees[0][PACKER::get_bucketid(f5, RB, SM)];
 		const u32 slot1_v2_2 = PACKER::get_slot1(f5, RB, SM);
 		const u32 slot0_v2_2 = PACKER::get_slot0(f5, slot1_v2_2, RB, SM);
 
 		u32 f6 = buck_v2_2[slot1_v2_2].hash[6];
-		const slot* buck_fin_3 = eq->round0trees[packer_default::get_bucketid(f6, 8, RB8_NSLOTS)];
+		auto buck_fin_3 = eq->round0trees[packer_default::get_bucketid(f6, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_3 = packer_default::get_slot1(f6, 8, RB8_NSLOTS);
 		const u32 slot0_fin_3 = packer_default::get_slot0(f6, slot1_fin_3, 8, RB8_NSLOTS);
 
@@ -1802,7 +1778,7 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		if (CHECK_DUP(5)) continue;
 
 		u32 f7 = buck_v2_2[slot0_v2_2].hash[6];
-		const slot* buck_fin_4 = eq->round0trees[packer_default::get_bucketid(f7, 8, RB8_NSLOTS)];
+		auto buck_fin_4 = eq->round0trees[packer_default::get_bucketid(f7, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_4 = packer_default::get_slot1(f7, 8, RB8_NSLOTS);
 		const u32 slot0_fin_4 = packer_default::get_slot0(f7, slot1_fin_4, 8, RB8_NSLOTS);
 
@@ -1811,18 +1787,18 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		ind[7] = buck_fin_4[slot0_fin_4].hash[7];
 		if (CHECK_DUP(7)) continue;
 
-		u32 f8 = buck_v4[slot0_v4].hash[1];
-		const slottiny* buck_v3_2 = &eq->round2trees[PACKER::get_bucketid(f8, RB, SM)].treestiny[0];
+		u32 f8 = buck_v4[slot0_v4] & 0x7fffffffu;
+		auto buck_v3_2 = eq->round2trees[PACKER::get_bucketid(f8, RB, SM)];
 		const u32 slot1_v3_2 = PACKER::get_slot1(f8, RB, SM);
 		const u32 slot0_v3_2 = PACKER::get_slot0(f8, slot1_v3_2, RB, SM);
 
-		u32 f9 = buck_v3_2[slot1_v3_2].hash[1];
-		const slot* buck_v2_3 = eq->trees[0][PACKER::get_bucketid(f9, RB, SM)];
+		u32 f9 = buck_v3_2[slot1_v3_2].meta.hash[1];
+		auto buck_v2_3 = eq->trees[0][PACKER::get_bucketid(f9, RB, SM)];
 		const u32 slot1_v2_3 = PACKER::get_slot1(f9, RB, SM);
 		const u32 slot0_v2_3 = PACKER::get_slot0(f9, slot1_v2_3, RB, SM);
 
 		u32 f10 = buck_v2_3[slot1_v2_3].hash[6];
-		const slot* buck_fin_5 = eq->round0trees[packer_default::get_bucketid(f10, 8, RB8_NSLOTS)];
+		auto buck_fin_5 = eq->round0trees[packer_default::get_bucketid(f10, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_5 = packer_default::get_slot1(f10, 8, RB8_NSLOTS);
 		const u32 slot0_fin_5 = packer_default::get_slot0(f10, slot1_fin_5, 8, RB8_NSLOTS);
 
@@ -1832,7 +1808,7 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		if (CHECK_DUP(9)) continue;
 
 		u32 f11 = buck_v2_3[slot0_v2_3].hash[6];
-		const slot* buck_fin_6 = eq->round0trees[packer_default::get_bucketid(f11, 8, RB8_NSLOTS)];
+		auto buck_fin_6 = eq->round0trees[packer_default::get_bucketid(f11, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_6 = packer_default::get_slot1(f11, 8, RB8_NSLOTS);
 		const u32 slot0_fin_6 = packer_default::get_slot0(f11, slot1_fin_6, 8, RB8_NSLOTS);
 
@@ -1841,13 +1817,13 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		ind[11] = buck_fin_6[slot0_fin_6].hash[7];
 		if (CHECK_DUP(11)) continue;
 
-		u32 f12 = buck_v3_2[slot0_v3_2].hash[1];
-		const slot* buck_v2_4 = eq->trees[0][PACKER::get_bucketid(f12, RB, SM)];
+		u32 f12 = buck_v3_2[slot0_v3_2].meta.hash[1];
+		auto buck_v2_4 = eq->trees[0][PACKER::get_bucketid(f12, RB, SM)];
 		const u32 slot1_v2_4 = PACKER::get_slot1(f12, RB, SM);
 		const u32 slot0_v2_4 = PACKER::get_slot0(f12, slot1_v2_4, RB, SM);
 
 		u32 f13 = buck_v2_4[slot1_v2_4].hash[6];
-		const slot* buck_fin_7 = eq->round0trees[packer_default::get_bucketid(f13, 8, RB8_NSLOTS)];
+		auto buck_fin_7 = eq->round0trees[packer_default::get_bucketid(f13, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_7 = packer_default::get_slot1(f13, 8, RB8_NSLOTS);
 		const u32 slot0_fin_7 = packer_default::get_slot0(f13, slot1_fin_7, 8, RB8_NSLOTS);
 
@@ -1857,7 +1833,7 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 		if (CHECK_DUP(13)) continue;
 
 		u32 f14 = buck_v2_4[slot0_v2_4].hash[6];
-		const slot* buck_fin_8 = eq->round0trees[packer_default::get_bucketid(f14, 8, RB8_NSLOTS)];
+		auto buck_fin_8 = eq->round0trees[packer_default::get_bucketid(f14, 8, RB8_NSLOTS)];
 		const u32 slot1_fin_8 = packer_default::get_slot1(f14, 8, RB8_NSLOTS);
 		const u32 slot0_fin_8 = packer_default::get_slot0(f14, slot1_fin_8, 8, RB8_NSLOTS);
 
@@ -1885,13 +1861,11 @@ __device__ __forceinline__ void digit_last_wdc(equi<RB, SM>* eq)
 }
 
 // Stable names keep the host independent of nvcc's template name mangling.
-#if __CUDA_ARCH__ == 500
-using G = Geometry<true>;
-using Packer = packer_default;
-#else
+// R3 requires 11 bucket bits + 20 bits of Cantor rank.
 using G = Geometry<false>;
 using Packer = packer_cantor;
-#endif
+static_assert(G::bits == 9 && (G::slots - 1) * (G::slots + 2) / 2 < (1u<<20),
+              "R3 parent reference would overlap the residual bit");
 constexpr u32 bits = G::bits, slots = G::slots, rests = 1u << bits;
 extern "C" {
 __global__ void round0(G::State* e) { digit_first_blake3<bits, slots, Packer>(e); }
@@ -1899,7 +1873,7 @@ __global__ void round1(G::State* e) { digit_1<bits, slots, 12, Packer, 4 * rests
 __global__ void round2(G::State* e) { digit_2<bits, slots, 12, Packer, 4 * rests, G::threads>(e); }
 __global__ void round3(G::State* e) { digit_3<bits, slots, 12, Packer, 4 * rests, G::threads>(e); }
 __global__ void round4(G::State* e) { digit_4<bits, slots, 12, Packer, 4 * rests, G::threads>(e); }
-__global__ void round5(G::State* e) { digit_5<bits, slots, 12, Packer, 4 * rests, G::threads>(e); }
+__global__ void round5(G::State* e) { digit_5<bits, slots, 12, Packer, 4 * rests, 512>(e); }
 __global__ void round6(G::State* e) { digit_6<bits, slots, 11, Packer, 3 * rests>(e); }
 __global__ void round7(G::State* e) { digit_7<bits, slots, 11, Packer, 3 * rests>(e); }
 __global__ void round8(G::State* e) { digit_8<bits, slots, 11, Packer, 3 * rests>(e); }

@@ -4,6 +4,8 @@
 // cuda_djezo.cpp self-test and canonicalization, miners/gpu/worker.cpp encoding.
 #include <cuda.h>
 #include <array>
+#include <cstdlib>
+#include <cstddef>
 #include <algorithm>
 #include <cstring>
 #include <iostream>
@@ -63,7 +65,7 @@ using G = Geometry<false>;
 using State = G::State;
 using Header = std::array<uint8_t,140>;
 struct Staging { u32 state[11]; scontainerreal output; };
-struct Frame { Staging* host{}; CUgraphExec graph{}; CUevent done{}; };
+struct Frame { CUstream queue{}; CUdeviceptr table{}; Staging* host{}; CUgraphExec graph{}; CUevent done{}; };
 
 void emit(scontainerreal& out) {
     constexpr char hex[] = "0123456789abcdef";
@@ -98,17 +100,29 @@ void emit(scontainerreal& out) {
 
 struct Solver {
     CUcontext ctx{};
-    CUdeviceptr memory{};
     CUfunction rounds[10]{};
-    CUstream stream{};
-    Frame frames[2]{};
+    Frame frames[4]{};
+    size_t streams = 3;
+    size_t width = batch;
+    // The pool client keeps nine headers queued. Stay below that limit even
+    // with more tables, and bound work lost when the pool replaces its job.
+    void configure() {
+        if (const char* opt = std::getenv("TCASH_STREAMS")) {
+            if (opt[0] < '1' || opt[0] > '4' || opt[1] != 0)
+                throw std::invalid_argument("TCASH_STREAMS must be 1, 2, 3 or 4");
+            streams = opt[0] - '0';
+        }
+        width = std::min<size_t>(batch, 8 / streams);
+    }
     ~Solver() {
         if (!ctx) return;
-        if (stream) cuStreamSynchronize(stream);
+        for (auto& f : frames) if (f.queue) cuStreamSynchronize(f.queue);
         for (auto& f : frames) {
             if (f.graph) cuGraphExecDestroy(f.graph);
             if (f.done) cuEventDestroy(f.done);
             if (f.host) cuMemFreeHost(f.host);
+            if (f.queue) cuStreamDestroy(f.queue);
+            if (f.table) cuMemFree(f.table);
         }
         cuCtxDestroy(ctx);
     }
@@ -121,21 +135,27 @@ struct Solver {
         DRIVER(cuModuleLoadData,&module,kernels);
         for (unsigned i=0; i<10; ++i)
             DRIVER(cuModuleGetFunction,&rounds[i],module,("round"+std::to_string(i)).c_str());
-        DRIVER(cuMemAlloc,&memory,sizeof(State));
-        verify(module,memory);
-        // One stream deliberately serializes both graphs over a common hash table.
-        // The host can read one pinned result while the other graph is executing.
-        DRIVER(cuStreamCreate,&stream,CU_STREAM_NON_BLOCKING);
-        for (auto& frame: frames) capture(frame);
+        configure();
+        // Keep an independent collision table per active stream. Frames never
+        // share an in-flight GPU result, even if they finish out of order.
+        for (size_t i=0; i<streams; ++i) {
+            auto& frame=frames[i];
+            DRIVER(cuMemAlloc,&frame.table,sizeof(State));
+            DRIVER(cuStreamCreate,&frame.queue,CU_STREAM_NON_BLOCKING);
+        }
+        verify(module,frames[0].table);
+        for (size_t i=0; i<streams; ++i) capture(frames[i]);
     }
     void capture(Frame& f) {
+        auto stream=f.queue;
+        auto memory=f.table;
         constexpr unsigned blocks=1u << (DIGITBITS-G::bits), rests=1u << G::bits;
         constexpr unsigned grid[]={NBLOCKS/FD_THREADS,4096,blocks,blocks,blocks,blocks,blocks,blocks,blocks,4096};
-        constexpr unsigned block[]={FD_THREADS,512,G::threads,G::threads,G::threads,G::threads,rests,rests,rests,128};
-        DRIVER(cuMemAllocHost,reinterpret_cast<void**>(&f.host),sizeof(Staging)*batch);
+        constexpr unsigned block[]={FD_THREADS,512,G::threads,G::threads,G::threads,512,rests,rests,rests,128};
+        DRIVER(cuMemAllocHost,reinterpret_cast<void**>(&f.host),sizeof(Staging)*width);
         DRIVER(cuEventCreate,&f.done,CU_EVENT_DISABLE_TIMING);
         DRIVER(cuStreamBeginCapture,stream,CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
-        for (unsigned n=0; n<batch; ++n) {
+        for (unsigned n=0; n<width; ++n) {
             DRIVER(cuMemcpyHtoDAsync,memory+offsetof(State,blake_h32),f.host[n].state,sizeof(f.host[n].state),stream);
             DRIVER(cuMemsetD8Async,memory+offsetof(State,edata),0,sizeof(State::edata),stream);
             void* args[]={&memory};
@@ -155,12 +175,12 @@ struct Solver {
         std::copy_n(b3.tail,3,f.host[n].state+8);
     }
     void submit(Frame& f) {
-        DRIVER(cuGraphLaunch,f.graph,stream);
-        DRIVER(cuEventRecord,f.done,stream);
+        DRIVER(cuGraphLaunch,f.graph,f.queue);
+        DRIVER(cuEventRecord,f.done,f.queue);
     }
-    void finish(Frame& f, size_t count=batch) {
+    void finish(Frame& f, size_t count=0) {
         DRIVER(cuEventSynchronize,f.done);
-        for (unsigned n=0; n<count; ++n) emit(f.host[n].output);
+        for (unsigned n=0; n<(count ? count : width); ++n) emit(f.host[n].output);
     }
 };
 unsigned digit(char c) {
@@ -198,18 +218,18 @@ int main(int argc,char** argv) try {
         if (line.size()!=header.size()*2) throw std::invalid_argument("invalid header length");
         for (size_t i=0; i<header.size(); ++i)
             header[i]=static_cast<uint8_t>((digit(line[2*i])<<4)|digit(line[2*i+1]));
-        gpu.prepare(gpu.frames[queued % 2],used++,header);
-        if (used==batch) {
+        gpu.prepare(gpu.frames[queued % gpu.streams],used++,header);
+        if (used==gpu.width) {
             used=0;
-            gpu.submit(gpu.frames[queued++ % 2]);
-            if (queued-completed==2) gpu.finish(gpu.frames[completed++ % 2]);
+            gpu.submit(gpu.frames[queued++ % gpu.streams]);
+            if (queued-completed==gpu.streams) gpu.finish(gpu.frames[completed++ % gpu.streams]);
         }
     }
-    while (completed<queued) gpu.finish(gpu.frames[completed++ % 2]);
+    while (completed<queued) gpu.finish(gpu.frames[completed++ % gpu.streams]);
     // The offline benchmark may end on a partial batch. Ignore padding outputs.
     if (used) {
-        auto& tail=gpu.frames[queued % 2];
-        for (size_t n=used; n<batch; ++n) gpu.prepare(tail,n,Header{});
+        auto& tail=gpu.frames[queued % gpu.streams];
+        for (size_t n=used; n<gpu.width; ++n) gpu.prepare(tail,n,Header{});
         gpu.submit(tail);
         gpu.finish(tail,used);
     }

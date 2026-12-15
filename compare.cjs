@@ -7,7 +7,7 @@ const lab=join(__dirname,'lab','results');
 const read=(stem, ext)=>readFileSync(join(lab,stem+'.'+ext),'utf8').trim();
 const result=[];
 let ref;
-for (const mode of ['balanced','full','batchwide']) {
+for (const mode of ['balanced','full','batchv2']) {
   let count=0, solutions=0, seconds=0, joules=0, maxTemp=0, checked=0;
   for (const order of ['d','e']) {
     const stem=mode+'-'+order;
